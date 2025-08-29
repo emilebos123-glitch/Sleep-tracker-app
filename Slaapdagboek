@@ -1,0 +1,487 @@
+/*
+Complete React + Supabase app with:
+- Client login (magic link)
+- Therapist role and therapist dashboard to manage linked clients
+- Sleep entry form with extra fields: caffeine, alcohol, nap_time, nap_duration, subjective_quality, rested_feeling
+- CSV export
+
+DATABASE SQL (run in Supabase SQL editor):
+
+-- profiles table (mirror of auth.users + role)
+create table if not exists profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  role text check (role in ('client','therapist')) default 'client',
+  full_name text
+);
+
+-- mapping therapist <-> client
+create table if not exists therapist_clients (
+  therapist_id uuid references profiles(id) on delete cascade,
+  client_id uuid references profiles(id) on delete cascade,
+  primary key (therapist_id, client_id)
+);
+
+-- sleep entries
+create table if not exists sleep_entries (
+  user_id uuid references profiles(id) on delete cascade,
+  date date not null,
+  SOL int,
+  WASO int,
+  EMA int,
+  TWT int,
+  TIB int,
+  TST int,
+  SE float8,
+  FNA int,
+  caffeine int default 0,
+  alcohol int default 0,
+  nap_time time,
+  nap_duration int,
+  subjective_quality int,
+  rested_feeling int,
+  primary key (user_id, date)
+);
+
+-- RLS: enable and policy examples (enable Row Level Security in Supabase UI first)
+-- Allow users to manage their own profile row (insert/update/select)
+create policy "profiles_self" on public.profiles for all
+  using (auth.uid() = id)
+  with check (auth.uid() = id);
+
+-- Allow clients to read their own sleep entries; allow therapists to read entries of their linked clients
+create policy "sleep_select_owner_or_therapist" on public.sleep_entries for select
+  using (
+    auth.uid() = user_id
+    or auth.uid() in (
+      select therapist_id from therapist_clients where client_id = sleep_entries.user_id
+    )
+  );
+
+create policy "sleep_insert_own" on public.sleep_entries for insert
+  with check (auth.uid() = user_id);
+
+create policy "sleep_update_own" on public.sleep_entries for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+*/
+
+import React, { useEffect, useMemo, useState } from "react";
+import { createClient } from "@supabase/supabase-js";
+import { Auth } from "@supabase/auth-ui-react";
+import { ThemeSupa } from "@supabase/auth-ui-shared";
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
+
+// Environment
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [profile, setProfile] = useState(null);
+
+  useEffect(() => {
+    const init = async () => {
+      const { data } = await supabase.auth.getSession();
+      setSession(data?.session ?? null);
+    };
+    init();
+    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, s) => {
+      setSession(s ?? null);
+    });
+    return () => listener?.subscription?.unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    const fetchProfile = async () => {
+      const uid = session.user.id;
+      const { data } = await supabase.from("profiles").select("id, role, full_name").eq("id", uid).single();
+      if (data) setProfile(data);
+      else {
+        // create profile row if missing
+        await supabase.from("profiles").upsert({ id: uid, role: "client" });
+        setProfile({ id: uid, role: "client", full_name: null });
+      }
+    };
+    fetchProfile();
+  }, [session]);
+
+  if (!session) {
+    return (
+      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-6">
+        <div className="bg-white rounded-2xl shadow-lg p-6 w-full max-w-md">
+          <h1 className="text-xl font-bold mb-2">Slaapdagboek – Inloggen</h1>
+          <p className="text-gray-600 mb-4">Log in met je e-mail (magic link).</p>
+          <Auth
+            supabaseClient={supabase}
+            appearance={{ theme: ThemeSupa }}
+            providers={[]}
+            view="magic_link"
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // while profile loading
+  if (!profile) return <div className="p-6">Laden...</div>;
+
+  return (
+    <div className="p-6">
+      <div className="flex justify-between items-center mb-6">
+        <h1 className="text-2xl font-bold">Slaapdagboek</h1>
+        <div className="flex items-center gap-3">
+          <span className="text-sm text-gray-600">{profile.role.toUpperCase()}</span>
+          <button className="bg-gray-800 text-white px-3 py-1 rounded" onClick={() => supabase.auth.signOut()}>Uitloggen</button>
+        </div>
+      </div>
+
+      {profile.role === "therapist" ? (
+        <TherapistDashboard profile={profile} />
+      ) : (
+        <ClientView profile={profile} />
+      )}
+    </div>
+  );
+}
+
+function ClientView({ profile }) {
+  const [bedTime, setBedTime] = useState("");
+  const [sleepTime, setSleepTime] = useState("");
+  const [wakeMoments, setWakeMoments] = useState([]);
+  const [finalWake, setFinalWake] = useState("");
+  const [getUpTime, setGetUpTime] = useState("");
+  const [caffeine, setCaffeine] = useState(0);
+  const [alcohol, setAlcohol] = useState(0);
+  const [napTime, setNapTime] = useState("");
+  const [napDuration, setNapDuration] = useState(0);
+  const [subjectiveQuality, setSubjectiveQuality] = useState(5);
+  const [restedFeeling, setRestedFeeling] = useState(5);
+  const [history, setHistory] = useState([]);
+
+  const uid = profile.id;
+
+  useEffect(() => {
+    const fetch = async () => {
+      const { data } = await supabase
+        .from("sleep_entries")
+        .select("*, profiles(full_name)")
+        .eq("user_id", uid)
+        .order("date", { ascending: true });
+      if (data) setHistory(data.map(normalize));
+    };
+    fetch();
+  }, [uid]);
+
+  const normalize = (d) => ({
+    ...d,
+    SOL: Number(d.SOL || 0),
+    WASO: Number(d.WASO || 0),
+    EMA: Number(d.EMA || 0),
+    TWT: Number(d.TWT || 0),
+    TIB: Number(d.TIB || 0),
+    TST: Number(d.TST || 0),
+    SE: Number(d.SE || 0),
+    FNA: Number(d.FNA || 0),
+    caffeine: Number(d.caffeine || 0),
+    alcohol: Number(d.alcohol || 0),
+    nap_duration: Number(d.nap_duration || 0),
+    subjective_quality: Number(d.subjective_quality || 0),
+    rested_feeling: Number(d.rested_feeling || 0),
+  });
+
+  const addWakeMoment = () => setWakeMoments((p) => [...p, { time: "", duration: 0 }]);
+  const updateWakeMoment = (i, f, v) => setWakeMoments((p) => { const x = [...p]; x[i] = { ...x[i], [f]: f === 'duration' ? Number(v) : v }; return x; });
+
+  const toMinutes = (time) => {
+    if (!time) return 0;
+    const [h, m] = time.split(":").map(Number);
+    return h * 60 + m;
+  };
+
+  const SOL = toMinutes(sleepTime) - toMinutes(bedTime);
+  const EMA = toMinutes(getUpTime) - toMinutes(finalWake);
+  const TIB = toMinutes(getUpTime) - toMinutes(bedTime);
+  const WASO = wakeMoments.reduce((acc, w) => acc + (Number(w.duration) || 0), 0);
+  const TWT = SOL + WASO + EMA;
+  const TST = TIB - TWT;
+  const SE = TIB > 0 ? Number(((TST / TIB) * 100).toFixed(1)) : 0;
+  const FNA = wakeMoments.length;
+
+  const saveDay = async () => {
+    const isoDate = new Date().toISOString().slice(0, 10);
+    const entry = {
+      user_id: uid,
+      date: isoDate,
+      SOL, WASO, EMA, TWT, TIB, TST, SE, FNA,
+      caffeine, alcohol, nap_time: napTime || null, nap_duration: napDuration || 0,
+      subjective_quality: subjectiveQuality, rested_feeling: restedFeeling
+    };
+    const { error } = await supabase.from("sleep_entries").upsert(entry, { onConflict: "user_id,date" });
+    if (!error) {
+      setHistory((p) => {
+        const idx = p.findIndex(x => x.date === isoDate);
+        if (idx === -1) return [...p, entry].sort((a,b)=>a.date.localeCompare(b.date));
+        const copy = [...p]; copy[idx] = entry; return copy;
+      });
+      // reset inputs
+      setBedTime(""); setSleepTime(""); setWakeMoments([]); setFinalWake(""); setGetUpTime("");
+      setCaffeine(0); setAlcohol(0); setNapTime(""); setNapDuration(0); setSubjectiveQuality(5); setRestedFeeling(5);
+    } else alert("Opslaan mislukt");
+  };
+
+  const exportCSV = () => {
+    const headers = ["date","SOL","WASO","EMA","TWT","TIB","TST","SE","FNA","caffeine","alcohol","nap_time","nap_duration","subjective_quality","rested_feeling"];
+    const rows = history.map(e => headers.map(h => (e[h] ?? e[h.replace(/_/g,'')]) ?? "").join(","));
+    const csv = [headers.join(","), ...rows].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url; a.download = `sleep_${profile.id}.csv`; a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const getSummary = useMemo(() => (days) => {
+    if (history.length === 0) return null;
+    const last = history.slice(-days);
+    const avg = (k) => (last.reduce((s,d) => s + Number(d[k] || 0),0)/last.length).toFixed(1);
+    return { avgSOL: avg('SOL'), avgWASO: avg('WASO'), avgEMA: avg('EMA'), avgTWT: avg('TWT'), avgTIB: avg('TIB'), avgTST: avg('TST'), avgSE: avg('SE'), avgFNA: avg('FNA') };
+  }, [history]);
+
+  const weekly = getSummary(7);
+  const monthly = getSummary(30);
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div className="bg-white rounded p-6 shadow">
+        <h2 className="font-bold mb-4">Dagelijkse invoer</h2>
+        <label>Naar bed</label>
+        <input type="time" value={bedTime} onChange={(e)=>setBedTime(e.target.value)} className="w-full mb-2 border rounded p-2" />
+        <label>In slaap gevallen</label>
+        <input type="time" value={sleepTime} onChange={(e)=>setSleepTime(e.target.value)} className="w-full mb-2 border rounded p-2" />
+
+        <label className="mt-2">Nachtelijke awakenings</label>
+        {wakeMoments.map((w,i)=>(
+          <div key={i} className="flex gap-2 mb-2">
+            <input type="time" value={w.time} onChange={(e)=>updateWakeMoment(i,'time',e.target.value)} className="border rounded p-2 w-1/2" />
+            <input type="number" min={0} value={w.duration} onChange={(e)=>updateWakeMoment(i,'duration',e.target.value)} placeholder="Duur (min)" className="border rounded p-2 w-1/2" />
+          </div>
+        ))}
+        <button onClick={addWakeMoment} className="bg-blue-600 text-white px-3 py-1 rounded mb-4">+ Voeg awakening toe</button>
+
+        <label>Ochtend-ontwaken</label>
+        <input type="time" value={finalWake} onChange={(e)=>setFinalWake(e.target.value)} className="w-full mb-2 border rounded p-2" />
+        <label>Opgestaan</label>
+        <input type="time" value={getUpTime} onChange={(e)=>setGetUpTime(e.target.value)} className="w-full mb-2 border rounded p-2" />
+
+        <h3 className="mt-4 font-semibold">Extra velden</h3>
+        <label className="block">Caffeine (aantal)</label>
+        <input type="number" min={0} value={caffeine} onChange={(e)=>setCaffeine(Number(e.target.value))} className="w-full mb-2 border rounded p-2" />
+        <label className="block">Alcohol (aantal)</label>
+        <input type="number" min={0} value={alcohol} onChange={(e)=>setAlcohol(Number(e.target.value))} className="w-full mb-2 border rounded p-2" />
+        <label className="block">Dutje - start</label>
+        <input type="time" value={napTime} onChange={(e)=>setNapTime(e.target.value)} className="w-full mb-2 border rounded p-2" />
+        <label className="block">Dutje - duur (min)</label>
+        <input type="number" min={0} value={napDuration} onChange={(e)=>setNapDuration(Number(e.target.value))} className="w-full mb-2 border rounded p-2" />
+
+        <label className="block">Subjectieve slaapkwaliteit (1-10)</label>
+        <input type="range" min={1} max={10} value={subjectiveQuality} onChange={(e)=>setSubjectiveQuality(Number(e.target.value))} className="w-full mb-2" />
+        <div className="mb-2">{subjectiveQuality}</div>
+
+        <label className="block">Gevoel uitgerust (1-10)</label>
+        <input type="range" min={1} max={10} value={restedFeeling} onChange={(e)=>setRestedFeeling(Number(e.target.value))} className="w-full mb-2" />
+        <div className="mb-2">{restedFeeling}</div>
+
+        <h3 className="mt-3 font-semibold">Resultaten (automatisch)</h3>
+        <ul className="mb-3">
+          <li><b>SOL:</b> {SOL} min</li>
+          <li><b>WASO:</b> {WASO} min</li>
+          <li><b>EMA:</b> {EMA} min</li>
+          <li><b>TWT:</b> {TWT} min</li>
+          <li><b>TIB:</b> {TIB} min</li>
+          <li><b>TST:</b> {TST} min</li>
+          <li><b>SE:</b> {SE}%</li>
+          <li><b>FNA:</b> {FNA} keer</li>
+        </ul>
+
+        <div className="flex gap-2">
+          <button onClick={saveDay} className="bg-green-600 text-white px-4 py-2 rounded">Dag opslaan</button>
+          <button onClick={exportCSV} className="bg-yellow-500 text-white px-4 py-2 rounded">Exporteer naar CSV</button>
+        </div>
+      </div>
+
+      <div>
+        <div className="bg-white rounded p-6 shadow mb-6">
+          <h3 className="font-bold mb-3">Trends</h3>
+          {history.length > 0 ? (
+            <ResponsiveContainer width="100%" height={250}>
+              <LineChart data={history}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="date" />
+                <YAxis />
+                <Tooltip />
+                <Legend />
+                <Line type="monotone" dataKey="TST" name="TST" />
+                <Line type="monotone" dataKey="SE" name="SE" />
+              </LineChart>
+            </ResponsiveContainer>
+          ) : (
+            <div>Geen data</div>
+          )}
+        </div>
+
+        <div className="bg-white rounded p-6 shadow">
+          <h3 className="font-bold">Samenvattingen</h3>
+          {weekly && (
+            <div className="mb-3">
+              <h4 className="font-semibold">Wekelijks (7 dagen)</h4>
+              <ul>
+                <li>SOL: {weekly.avgSOL} min</li>
+                <li>WASO: {weekly.avgWASO} min</li>
+                <li>TST: {weekly.avgTST} min</li>
+                <li>SE: {weekly.avgSE} %</li>
+              </ul>
+            </div>
+          )}
+          {monthly && (
+            <div>
+              <h4 className="font-semibold">Maandelijks (30 dagen)</h4>
+              <ul>
+                <li>SOL: {monthly.avgSOL} min</li>
+                <li>WASO: {monthly.avgWASO} min</li>
+                <li>TST: {monthly.avgTST} min</li>
+                <li>SE: {monthly.avgSE} %</li>
+              </ul>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TherapistDashboard({ profile }) {
+  const [clients, setClients] = useState([]);
+  const [selectedClient, setSelectedClient] = useState(null);
+  const [linkClientId, setLinkClientId] = useState("");
+
+  useEffect(() => {
+    const fetchClients = async () => {
+      // fetch clients linked to this therapist
+      const { data } = await supabase
+        .from("therapist_clients")
+        .select("client_id, profiles(full_name)")
+        .eq("therapist_id", profile.id);
+      if (data) {
+        const normalized = data.map(d => ({ id: d.client_id, full_name: d.profiles?.full_name || d.client_id }));
+        setClients(normalized);
+      }
+    };
+    fetchClients();
+  }, [profile.id]);
+
+  const linkClient = async () => {
+    if (!linkClientId) return alert("Vul een client UUID in of gebruik e-mail -> lookup");
+    const { error } = await supabase.from("therapist_clients").upsert({ therapist_id: profile.id, client_id: linkClientId });
+    if (error) return alert("Koppeling mislukt");
+    setClients((p)=>[...p, { id: linkClientId, full_name: linkClientId }]);
+    setLinkClientId("");
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="col-span-1 bg-white rounded p-6 shadow">
+        <h3 className="font-bold mb-3">Cliënten</h3>
+        <ul className="mb-4">
+          {clients.map(c => (
+            <li key={c.id} className="flex justify-between items-center mb-2">
+              <button onClick={()=>setSelectedClient(c)} className="text-left">{c.full_name || c.id}</button>
+              <span className="text-xs text-gray-500">{c.id.slice(0,8)}</span>
+            </li>
+          ))}
+        </ul>
+        <div>
+          <label>Client UUID invoeren (of lookup later)</label>
+          <input value={linkClientId} onChange={(e)=>setLinkClientId(e.target.value)} className="w-full mb-2 border rounded p-2" />
+          <button onClick={linkClient} className="bg-blue-600 text-white px-3 py-1 rounded">Koppel client</button>
+        </div>
+      </div>
+
+      <div className="col-span-2 bg-white rounded p-6 shadow">
+        <h3 className="font-bold mb-3">Gekozen cliënt</h3>
+        {selectedClient ? (
+          <TherapistClientView client={selectedClient} therapistId={profile.id} />
+        ) : (
+          <div>Kies een cliënt om de data te bekijken</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TherapistClientView({ client }) {
+  const [history, setHistory] = useState([]);
+
+  useEffect(() => {
+    const fetch = async () => {
+      const { data } = await supabase.from("sleep_entries").select("*").eq("user_id", client.id).order("date", { ascending: true });
+      if (data) setHistory(data.map(d=>d));
+    };
+    fetch();
+  }, [client.id]);
+
+  const exportCSV = () => {
+    const headers = ["date","SOL","WASO","EMA","TWT","TIB","TST","SE","FNA","caffeine","alcohol","nap_time","nap_duration","subjective_quality","rested_feeling"];
+    const rows = history.map(e => headers.map(h => (e[h] ?? '')).join(','));
+    const csv = [headers.join(','), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `sleep_${client.id}.csv`; a.click(); URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div>
+      <div className="mb-4">
+        <h4 className="font-semibold">{client.full_name || client.id}</h4>
+        <button onClick={exportCSV} className="bg-yellow-500 text-white px-3 py-1 rounded">Exporteer cliënt CSV</button>
+      </div>
+
+      <div>
+        {history.length > 0 ? (
+          <table className="w-full border-collapse">
+            <thead>
+              <tr>
+                <th className="border p-1">date</th>
+                <th className="border p-1">TST</th>
+                <th className="border p-1">SE</th>
+                <th className="border p-1">SOL</th>
+                <th className="border p-1">WASO</th>
+                <th className="border p-1">caffeine</th>
+                <th className="border p-1">alcohol</th>
+                <th className="border p-1">nap_dur</th>
+                <th className="border p-1">quality</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map(row => (
+                <tr key={row.date}>
+                  <td className="border p-1">{row.date}</td>
+                  <td className="border p-1">{row.TST}</td>
+                  <td className="border p-1">{row.SE}</td>
+                  <td className="border p-1">{row.SOL}</td>
+                  <td className="border p-1">{row.WASO}</td>
+                  <td className="border p-1">{row.caffeine}</td>
+                  <td className="border p-1">{row.alcohol}</td>
+                  <td className="border p-1">{row.nap_duration}</td>
+                  <td className="border p-1">{row.subjective_quality}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <div>Geen data</div>
+        )}
+      </div>
+    </div>
+  );
+}
