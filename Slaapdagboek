@@ -485,3 +485,28 @@ function TherapistClientView({ client }) {
     </div>
   );
 }
+{
+  "name": "sleep-tracker-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.20.1",
+    "recharts": "^2.9.0"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0"
+  }
+}
+git init
+git add .
+git commit -m "Initial sleep tracker app"
+git branch -M main
+git remote add origin https://github.com/<jouw-gebruikersnaam>/sleep-tracker-app.git
+git push -u origin main
